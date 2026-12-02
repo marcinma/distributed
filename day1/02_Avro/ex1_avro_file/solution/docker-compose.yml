@@ -1,0 +1,28 @@
+name: library-02-ex1
+
+services:
+
+  # Step 1: build the project -> target/library-avro-file-1.0.jar + target/lib/*
+  build:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: ["mvn", "-B", "package"]
+
+  # Step 2: run the demo. Argument: [file]
+  demo:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    entrypoint: ["java", "-cp", "target/library-avro-file-1.0.jar:target/lib/*",
+                 "com.example.library.BooksFileDemo"]
+    command: ["books.avro"]
+
+
+volumes:
+  # Maven download cache (same name as in the other examples, so it is shared)
+  library-m2:
+    name: library-m2

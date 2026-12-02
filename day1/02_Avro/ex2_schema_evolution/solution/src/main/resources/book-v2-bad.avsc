@@ -1,0 +1,12 @@
+{
+  "type": "record",
+  "namespace": "com.example.library.avro",
+  "name": "Book",
+  "doc": "WRONG version 2: new field author has no default -> cannot read v1 data",
+  "fields": [
+    { "name": "isbn",       "type": "string" },
+    { "name": "title",      "type": "string" },
+    { "name": "author",     "type": "string" },
+    { "name": "isBorrowed", "type": "boolean" }
+  ]
+}

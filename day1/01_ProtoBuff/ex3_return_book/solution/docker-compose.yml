@@ -1,0 +1,89 @@
+# Docker Compose equivalent of the README docker commands.
+#
+#   docker compose up -d                 -> build (mvn package), then start the server
+#   docker compose run --rm client       -> list books and borrow the default ISBN
+#   docker compose run --rm client library-server 50051 978-0132350884
+#   docker compose run --rm client-avro  -> same, with Avro messages (LibraryClientAvro)
+#   docker compose run --rm client-avro library-server 50051
+#   docker compose run --rm client-return  -> return 978-0134685991 (exercise 01/ex3)
+#   docker compose run --rm client-return library-server 50051 978-0132350884
+#   docker compose logs -f library-server
+#   docker compose down
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-01-ex3
+
+services:
+
+  # Step 1: build the project (same as: docker run ... mvn -B package)
+  build:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: ["mvn", "-B", "package"]
+
+  # Step 3: the gRPC server (NettyServerBuilder on port 50051)
+  library-server:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    ports:
+      - "50051:50051"
+    command: ["java", "-cp", "target/library-grpc-1.0.jar:target/lib/*",
+              "com.example.library.LibraryServer", "50051"]
+
+    # Healthy when port 50051 accepts TCP connections
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/50051"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Step 4: the client. Only runs with "docker compose run" (profile "client").
+  # Arguments: <host> <port> [isbn]
+  client:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    profiles: ["client"]
+    entrypoint: ["java", "-cp", "target/library-grpc-1.0.jar:target/lib/*",
+                 "com.example.library.LibraryClient"]
+    command: ["library-server", "50051", "978-0134685991"]
+    depends_on:
+      - library-server
+  # Avro client (LibraryClientAvro). Only runs with "docker compose run".
+  # Arguments: <host> <port> [isbn]
+  client-avro:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    profiles: ["client"]
+    entrypoint: ["java", "-cp", "target/library-grpc-1.0.jar:target/lib/*",
+                 "com.example.library.LibraryClientAvro"]
+    command: ["library-server", "50051", "978-0201633610"]
+    depends_on:
+      - library-server
+
+  # Return client (ReturnClient, exercise 01/ex3). Only runs with "docker compose run".
+  # Arguments: <host> <port> <isbn>
+  client-return:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    profiles: ["client"]
+    entrypoint: ["java", "-cp", "target/library-grpc-1.0.jar:target/lib/*",
+                 "com.example.library.ReturnClient"]
+    command: ["library-server", "50051", "978-0134685991"]
+    depends_on:
+      - library-server
+
+volumes:
+  # Same Maven cache volume name as in the plain docker commands
+  library-m2:
+    name: library-m2

@@ -1,0 +1,26 @@
+// Avro version of the library contract (same structure as library.proto).
+// avro-maven-plugin generates Java classes in package com.example.library.avro.
+// The gRPC service itself (LibraryServiceAvro) is defined in LibraryAvroService.java,
+// because there is no Avro code generator for gRPC.
+@namespace("com.example.library.avro")
+protocol LibraryAvro {
+
+  // A book in the library.
+  record Book {
+    string isbn;
+    string title;
+    boolean isBorrowed;
+  }
+
+  // Borrow action: which book to borrow.
+  record BorrowRequest {
+    string isbn;
+  }
+
+  record ListBooksRequest {
+  }
+
+  record ListBooksResponse {
+    array<Book> books;
+  }
+}

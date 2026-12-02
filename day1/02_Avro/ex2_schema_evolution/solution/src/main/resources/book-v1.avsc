@@ -1,0 +1,11 @@
+{
+  "type": "record",
+  "namespace": "com.example.library.avro",
+  "name": "Book",
+  "doc": "Version 1 = Book in ../../gRPC/src/main/avro/library.avdl",
+  "fields": [
+    { "name": "isbn",       "type": "string" },
+    { "name": "title",      "type": "string" },
+    { "name": "isBorrowed", "type": "boolean" }
+  ]
+}

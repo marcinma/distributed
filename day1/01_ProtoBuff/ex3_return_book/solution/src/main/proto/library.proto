@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package library;
+
+option java_multiple_files = true;
+option java_package = "com.example.library.grpc";
+option java_outer_classname = "LibraryProto";
+
+// A book in the library.
+message Book {
+  string isbn = 1;
+  string title = 2;
+  bool is_borrowed = 3;
+}
+
+// Borrow action: which book to borrow.
+message BorrowRequest {
+  string isbn = 1;
+}
+
+// Return action: which book to give back.
+message ReturnRequest {
+  string isbn = 1;
+}
+
+message ListBooksRequest {}
+
+message ListBooksResponse {
+  repeated Book books = 1;
+}
+
+service LibraryService {
+  // Returns all books with their current borrow state.
+  rpc ListBooks (ListBooksRequest) returns (ListBooksResponse);
+
+  // Borrows a book. Returns the updated book.
+  // Errors: NOT_FOUND (unknown ISBN), FAILED_PRECONDITION (already borrowed).
+  rpc BorrowBook (BorrowRequest) returns (Book);
+
+  // Returns a borrowed book. Returns the updated book.
+  // Errors: NOT_FOUND (unknown ISBN), FAILED_PRECONDITION (book is not borrowed).
+  rpc ReturnBook (ReturnRequest) returns (Book);
+}

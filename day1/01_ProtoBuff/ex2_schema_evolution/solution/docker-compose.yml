@@ -1,0 +1,33 @@
+# Exercise 01/ex2 solution: protobuf schema evolution (Book v1 <-> v2).
+#
+#   docker compose run --rm demo        -> build (mvn package), then run EvolutionDemo
+#
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-01-ex2
+
+services:
+
+  # Step 1: build the project -> target/library-proto-evolution-1.0.jar + target/lib/*
+  build:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: ["mvn", "-B", "package"]
+
+  # Step 2: run the demo.
+  demo:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    entrypoint: ["java", "-cp", "target/library-proto-evolution-1.0.jar:target/lib/*",
+                 "com.example.library.EvolutionDemo"]
+
+
+volumes:
+  # Maven download cache (same name as in the other examples, so it is shared)
+  library-m2:
+    name: library-m2

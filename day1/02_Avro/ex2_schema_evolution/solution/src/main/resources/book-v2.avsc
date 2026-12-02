@@ -1,0 +1,13 @@
+{
+  "type": "record",
+  "namespace": "com.example.library.avro",
+  "name": "Book",
+  "doc": "Version 2: title renamed to name (alias), new fields with defaults",
+  "fields": [
+    { "name": "isbn",       "type": "string" },
+    { "name": "name",       "type": "string", "aliases": ["title"] },
+    { "name": "author",     "type": "string", "default": "unknown" },
+    { "name": "isBorrowed", "type": "boolean", "default": false },
+    { "name": "tags",       "type": { "type": "array", "items": "string" }, "default": [] }
+  ]
+}

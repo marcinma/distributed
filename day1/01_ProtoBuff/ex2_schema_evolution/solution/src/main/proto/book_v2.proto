@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+// Version 2 of the book ("new service").
+// Safe changes only:
+//   - new fields get NEW numbers (4, 5, 6)
+//   - the removed field keeps its number and name reserved, so nobody can reuse them
+package library.v2;
+
+option java_multiple_files = true;
+option java_package = "com.example.library.v2";
+option java_outer_classname = "BookV2Proto";
+
+// Replaces the old bool is_borrowed: a book can now also be LOST.
+enum BookState {
+  BOOK_STATE_UNSPECIFIED = 0;
+  AVAILABLE = 1;
+  BORROWED = 2;
+  LOST = 3;
+}
+
+message Book {
+  // Field 3 (bool is_borrowed) was removed. Never use number 3 or this name again:
+  // old clients still send a bool with number 3.
+  reserved 3;
+  reserved "is_borrowed";
+
+  string isbn = 1;
+  string title = 2;
+  string author = 4;
+  repeated string tags = 5;
+  BookState state = 6;
+}

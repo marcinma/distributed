@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+// Version 1 of the book: the same fields as library.Book in ../../gRPC/src/main/proto/library.proto.
+// Think of it as the "old service" that is still running in production.
+package library.v1;
+
+option java_multiple_files = true;
+option java_package = "com.example.library.v1";
+option java_outer_classname = "BookV1Proto";
+
+message Book {
+  string isbn = 1;
+  string title = 2;
+  bool is_borrowed = 3;
+}

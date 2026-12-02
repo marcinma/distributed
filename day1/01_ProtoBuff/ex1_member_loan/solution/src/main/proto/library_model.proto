@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package library.model;
+
+// Well-known type, shipped with protoc and protobuf-java (no extra dependency).
+import "google/protobuf/timestamp.proto";
+
+option java_multiple_files = true;
+option java_package = "com.example.library.model";
+option java_outer_classname = "LibraryModelProto";
+
+// Kind of library member. The first value of a proto3 enum must be 0 = "not set".
+enum MemberType {
+  MEMBER_TYPE_UNSPECIFIED = 0;
+  STUDENT = 1;
+  STAFF = 2;
+}
+
+// A person who can borrow books.
+message Member {
+  string member_id = 1;
+  string name = 2;
+  string email = 3;
+  MemberType type = 4;
+}
+
+// One borrowed book: which book, who has it, and until when.
+message Loan {
+  string loan_id = 1;
+  string isbn = 2;          // same ISBN as library.Book in library.proto
+  string member_id = 3;
+  google.protobuf.Timestamp borrowed_at = 4;
+  google.protobuf.Timestamp due_at = 5;
+}
+
+// A member together with all current loans (repeated = list).
+message MemberLoans {
+  Member member = 1;
+  repeated Loan loans = 2;
+}
+
+message Book {
+  string isbn = 1;
+  string title = 2;
+  bool is_borrowed = 3;
+}

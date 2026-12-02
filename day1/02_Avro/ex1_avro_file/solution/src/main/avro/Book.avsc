@@ -1,0 +1,13 @@
+{
+  "type": "record",
+  "namespace": "com.example.library.avro",
+  "name": "Book",
+  "doc": "A book in the library",
+  "fields": [
+    { "name": "isbn",       "type": "string" },
+    { "name": "title",      "type": "string" },
+    { "name": "isBorrowed", "type": "boolean", "default": false },
+    { "name": "author",     "type": ["null", "string"], "default": null,
+      "doc": "Optional: a union with null. The default must match the FIRST type of the union." }
+  ]
+}
