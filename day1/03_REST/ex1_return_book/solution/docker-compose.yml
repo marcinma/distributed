@@ -1,0 +1,112 @@
+# Library REST service (Quarkus) with Docker Compose.
+#
+#   docker compose up -d                        -> build (mvn package), then start the server
+#   docker compose run --rm client              -> list books and borrow the default ISBN
+#   docker compose run --rm client 978-0132350884
+#   docker compose run --rm client ""           -> only list books
+#   docker compose run --rm client-etag         -> GET /books_etag (randomly 200 or 304)
+#   docker compose run --rm client-return       -> PUT /books/978-0134685991/return (exercise 03/ex1)
+#   docker compose run --rm client-return 978-0132350884
+#   docker compose logs -f library-server
+#   docker compose down
+#
+# Swagger UI: http://localhost:8080/q/swagger-ui
+# curl -s http://localhost:8080/books
+# curl -s -i -X PUT http://localhost:8080/books/978-0134685991/borrow   # 200, then 409 the second time
+# curl -s -i http://localhost:8080/books_etag                            # run a few times: 200 or 304
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-03-ex1
+
+services:
+
+  # Step 1: build the project -> target/quarkus-app/quarkus-run.jar
+  build:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: ["mvn", "-B", "package"]
+
+  # Step 2: the REST server (Quarkus, port 8080)
+  library-server:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    ports:
+      - "8080:8080"
+    command: ["java", "-jar", "target/quarkus-app/quarkus-run.jar"]
+    # Healthy when port 8080 accepts TCP connections
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/8080"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Step 3: curl client. Only runs with "docker compose run" (profile "client").
+  # Argument: [isbn]. Lists books, then borrows the ISBN (if not empty).
+  # Exit code 0 when the borrow returns HTTP 200, otherwise 1.
+  client:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE=http://library-server:8080
+        echo "== GET /books"
+        curl -s $$BASE/books
+        echo
+        if [ -n "$$1" ]; then
+          echo "== PUT /books/$$1/borrow"
+          code=$$(curl -s -o /tmp/body -w '%{http_code}' -X PUT $$BASE/books/$$1/borrow)
+          cat /tmp/body
+          echo
+          echo "HTTP $$code"
+          [ "$$code" = "200" ]
+        fi
+      - client
+    command: ["978-0134685991"]
+    depends_on:
+      library-server:
+        condition: service_healthy
+
+  # curl call to GET /books_etag, shows status line and headers (-i).
+  # Run it several times: about half of the calls return 304 Not Modified.
+  client-etag:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint: ["curl", "-s", "-i"]
+    command: ["http://library-server:8080/books_etag"]
+    depends_on:
+      library-server:
+        condition: service_healthy
+
+  # curl call to PUT /books/{isbn}/return (exercise 03/ex1). Argument: [isbn]
+  # Exit code 0 when the return gives HTTP 200, otherwise 1.
+  client-return:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE=http://library-server:8080
+        echo "== PUT /books/$$1/return"
+        code=$$(curl -s -o /tmp/body -w '%{http_code}' -X PUT $$BASE/books/$$1/return)
+        cat /tmp/body
+        echo
+        echo "HTTP $$code"
+        [ "$$code" = "200" ]
+      - client-return
+    command: ["978-0134685991"]
+    depends_on:
+      library-server:
+        condition: service_healthy
+
+volumes:
+  # Maven download cache (same name as in the gRPC example, so it is shared)
+  library-m2:
+    name: library-m2

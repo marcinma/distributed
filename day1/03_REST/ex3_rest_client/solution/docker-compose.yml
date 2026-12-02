@@ -1,0 +1,61 @@
+# Exercise 03/ex3 solution: library REST server + typed REST client with an ETag cache.
+#
+#   docker compose up -d                          -> build both modules (mvn package), start library-server
+#   docker compose run --rm client                -> read the list 5 times through the ETag cache
+#   docker compose run --rm client 5 978-0134685991   -> read 5x, borrow, read 5x again
+#   docker compose logs -f library-server
+#   docker compose down
+#
+# Swagger UI of the server: http://localhost:8080/q/swagger-ui
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-03-ex3
+
+services:
+
+  # Step 1: build both apps -> library-server/target/quarkus-app/quarkus-run.jar
+  #                            library-client/target/quarkus-app/quarkus-run.jar
+  build:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: ["mvn", "-B", "package"]
+
+  # Step 2: the REST server (same as exercise 03/ex2, port 8080)
+  library-server:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    ports:
+      - "8080:8080"
+    command: ["java", "-jar", "library-server/target/quarkus-app/quarkus-run.jar"]
+
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/8080"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Step 3: the REST client. Only runs with "docker compose run" (profile "client").
+  # Arguments: [rounds] [isbn]. Needs "docker compose up -d" first (the jar is built there).
+  client:
+    image: maven:3-eclipse-temurin-25-noble
+    profiles: ["client"]
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      QUARKUS_REST_CLIENT_LIBRARY_URL: http://library-server:8080
+    entrypoint: ["java", "-jar", "library-client/target/quarkus-app/quarkus-run.jar"]
+    command: ["5"]
+    depends_on:
+      library-server:
+        condition: service_healthy
+
+volumes:
+  # Maven download cache (same name as in the other examples, so it is shared)
+  library-m2:
+    name: library-m2
