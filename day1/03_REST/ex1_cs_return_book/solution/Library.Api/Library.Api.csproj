@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- C# twin of the Java REST example: ASP.NET Core minimal API on .NET 10 -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Library.Api</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- OpenAPI document at /openapi/v1.json (built into ASP.NET Core 10) -->
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.15" />
+    <!-- Swagger UI page for the OpenAPI document -->
+    <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" Version="11.0.1" />
+    <!-- Polly v8 (circuit breaker, fallback) - the resilience library used by .NET -->
+    <PackageReference Include="Microsoft.Extensions.Resilience" Version="10.11.1" />
+  </ItemGroup>
+
+</Project>

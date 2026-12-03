@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- C# twin of the Java REST example: ASP.NET Core minimal API on .NET 10 -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Library.Api</RootNamespace>
+    <!-- Exercise 03/ex2: lets the minimal API validation source generator (AddValidation) intercept the endpoints.
+         Not needed by every SDK version, harmless when not needed. -->
+    <InterceptorsNamespaces>$(InterceptorsNamespaces);Microsoft.AspNetCore.Http.Validation.Generated</InterceptorsNamespaces>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- OpenAPI document at /openapi/v1.json (built into ASP.NET Core 10) -->
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.15" />
+    <!-- Swagger UI page for the OpenAPI document -->
+    <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" Version="11.0.1" />
+    <!-- Polly v8 (circuit breaker, fallback) - the resilience library used by .NET -->
+    <PackageReference Include="Microsoft.Extensions.Resilience" Version="10.11.1" />
+    <!-- Exercise 04/ex1: EF Core 10 with the PostgreSQL provider (Npgsql) -->
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />
+    <!-- Exercise 04/ex3: health check that opens a connection with the DbContext (AddDbContextCheck) -->
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks.EntityFrameworkCore" Version="10.0.15" />
+  </ItemGroup>
+
+</Project>

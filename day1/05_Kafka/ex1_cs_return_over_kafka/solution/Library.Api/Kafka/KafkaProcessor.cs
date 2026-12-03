@@ -1,0 +1,106 @@
+using System.Text.Json;
+using Confluent.Kafka;
+using Microsoft.Extensions.Options;
+
+namespace Library.Api.Kafka;
+
+/// <summary>
+/// Request / reply over Kafka (exercise 05/ex1): reads one request, lets the subclass do the work with a
+/// <see cref="BookStore"/> of its own scope, and writes one result. C# version of
+/// <c>@Incoming("...-requests") @Outgoing("...-results")</c> in Quarkus.
+///
+///   topic InputTopic --(TRequest)--> HandleAsync --(TResult)--> topic OutputTopic
+///
+/// At-least-once: the offset of a request is stored only AFTER its result was written (acks=all).
+/// Auto-commit then commits the stored offsets every 5 s. A crash between "result written" and "offset
+/// committed" means the request is handled again after the restart.
+///
+/// An exception stops this processor (like the Quarkus failure strategy "fail"); the REST API keeps running.
+/// </summary>
+public abstract class KafkaProcessor<TRequest, TResult>(
+    IServiceScopeFactory scopes,
+    IOptions<KafkaOptions> options,
+    ILogger logger) : BackgroundService
+    where TRequest : class
+{
+    protected abstract string InputTopic { get; }
+    protected abstract string OutputTopic { get; }
+    /// <summary>Own consumer group per processor: separate offsets, rebalances do not stop the others.</summary>
+    protected abstract string GroupId { get; }
+
+    /// <summary>The business work: request -> result (with a scoped BookStore).</summary>
+    protected abstract Task<TResult> HandleAsync(TRequest request, BookStore store, CancellationToken ct);
+
+    protected ILogger Log => logger;
+    protected string BootstrapServers => options.Value.BootstrapServers;
+
+    // Consume() blocks a thread: run the loop on its own thread, not on the start-up thread.
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        Task.Factory.StartNew(() => RunAsync(stoppingToken), stoppingToken,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+
+    private async Task RunAsync(CancellationToken ct)
+    {
+        var consumerConfig = new ConsumerConfig
+        {
+            BootstrapServers = BootstrapServers,
+            GroupId = GroupId,
+            AutoOffsetReset = AutoOffsetReset.Earliest,      // first start of the group: read from the beginning
+            EnableAutoCommit = true,                          // commits the STORED offsets in the background ...
+            EnableAutoOffsetStore = false                     // ... and we store an offset only after the result
+        };
+        var producerConfig = new ProducerConfig
+        {
+            BootstrapServers = BootstrapServers,
+            Acks = Acks.All                                   // the result is safe in Kafka before we go on
+        };
+
+        using var consumer = new ConsumerBuilder<string, string>(consumerConfig).Build();
+        using var producer = new ProducerBuilder<string, string>(producerConfig).Build();
+        consumer.Subscribe(InputTopic);
+        logger.LogInformation("{Topic} -> {Output}: processor started (group {Group})", InputTopic, OutputTopic, GroupId);
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var record = consumer.Consume(ct);
+                await ProcessAsync(record, producer, ct);
+                consumer.StoreOffset(record);                 // done: may be committed now
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // normal shutdown
+        }
+        catch (Exception e)
+        {
+            logger.LogCritical(e, "{Topic}: processor STOPPED - the offset of the failed message is not committed", InputTopic);
+            throw;
+        }
+        finally
+        {
+            consumer.Close();                                 // commits stored offsets, leaves the group
+        }
+    }
+
+    /// <summary>One message: JSON -> request -> HandleAsync -> result JSON -> output topic (same key).</summary>
+    protected virtual async Task ProcessAsync(ConsumeResult<string, string> record, IProducer<string, string> producer,
+        CancellationToken ct)
+    {
+        var request = JsonSerializer.Deserialize<TRequest>(record.Message.Value, KafkaJson.Options)
+                      ?? throw new JsonException("Empty message");
+
+        TResult result;
+        await using (var scope = scopes.CreateAsyncScope())
+        {
+            result = await HandleAsync(request, scope.ServiceProvider.GetRequiredService<BookStore>(), ct);
+        }
+
+        await producer.ProduceAsync(OutputTopic, new Message<string, string>
+        {
+            Key = record.Message.Key,                         // same key (ISBN) -> same partition number
+            Value = JsonSerializer.Serialize(result, KafkaJson.Options)
+        }, ct);
+    }
+}

@@ -1,0 +1,169 @@
+# Library REST service (C#, ASP.NET Core minimal API, .NET 10) with PostgreSQL (EF Core) - exercise 04/ex1 (C#).
+#
+#   docker compose up -d build --wait            -> build (dotnet publish) -> out/library-api/
+#   docker compose up -d library-server --wait   -> start postgres + server, wait until port 8080 answers
+#   docker compose run --rm race                 -> 20 parallel borrows of one book (see exercise 04/ex2)
+#   docker compose exec postgres psql -U library -c "select * from books order by isbn"
+#   docker compose restart library-server        -> data is still there
+#   docker compose run --rm client               -> list books and borrow the default ISBN
+#   docker compose run --rm client-return        -> PUT /books/978-0134685991/return
+#   docker compose run --rm client-return 123    -> 404
+#   docker compose run --rm client-etag          -> GET /books_etag (randomly 200 or 304)
+#   docker compose run --rm client-add           -> POST /books (exercise 03/ex2): 201, then 409 the second time
+#   docker compose logs -f library-server
+#   docker compose down                          -> stop; data stays in the volume library-pgdata
+#   docker compose down -v                       -> stop AND delete the data
+#
+# Swagger UI: http://localhost:8080/swagger   OpenAPI: http://localhost:8080/openapi/v1.json
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-04-ex1-cs
+
+services:
+
+  # PostgreSQL 17. Local workshop credentials only (never use them outside your machine).
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: library
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library
+    ports:
+      - "5432:5432"          # for tools on the host (psql, DBeaver, IDE, dotnet run)
+    volumes:
+      - library-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "library", "-d", "library"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Step 1: build the project -> out/library-api/Library.Api.dll
+  build:
+    image: mcr.microsoft.com/dotnet/sdk:10.0
+    working_dir: /src
+    volumes:
+      - .:/src
+      - library-nuget:/root/.nuget/packages
+    command: ["dotnet", "publish", "Library.Api/Library.Api.csproj", "-c", "Release", "-o", "out/library-api"]
+
+  # Step 2: the REST server (ASP.NET Core runtime image, port 8080)
+  library-server:
+    image: mcr.microsoft.com/dotnet/aspnet:10.0
+    working_dir: /src
+    volumes:
+      - .:/src
+    ports:
+      - "8080:8080"
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+      # Exercise 04/ex1: the database in Compose. Local workshop credentials only - in TEST/PROD the
+      # connection string comes from a secret store / environment, never from a file in Git.
+      ConnectionStrings__Library: "Host=postgres;Port=5432;Database=library;Username=library;Password=library"
+    command: ["dotnet", "out/library-api/Library.Api.dll"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Healthy when port 8080 accepts TCP connections
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/8080"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # curl client: lists books, then borrows the ISBN (if not empty). Argument: [isbn]
+  # --retry: waits for the server if it is still starting. Exit code 0 when the borrow returns 200.
+  client:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE=http://library-server:8080
+        echo "== GET /books"
+        curl -s --retry 30 --retry-connrefused --retry-delay 2 $$BASE/books
+        echo
+        if [ -n "$$1" ]; then
+          echo "== PUT /books/$$1/borrow"
+          code=$$(curl -s -o /tmp/body -w '%{http_code}' -X PUT $$BASE/books/$$1/borrow)
+          cat /tmp/body 2>/dev/null
+          echo
+          echo "HTTP $$code"
+          [ "$$code" = "200" ]
+        fi
+      - client
+    command: ["978-0134685991"]
+
+  # curl client: PUT /books/{isbn}/return (exercise 03/ex1). Argument: [isbn]
+  client-return:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE=http://library-server:8080
+        echo "== PUT /books/$$1/return"
+        code=$$(curl -s --retry 30 --retry-connrefused --retry-delay 2 -o /tmp/body -w '%{http_code}' -X PUT $$BASE/books/$$1/return)
+        cat /tmp/body 2>/dev/null
+        echo
+        echo "HTTP $$code"
+        [ "$$code" = "200" ]
+      - client-return
+    command: ["978-0134685991"]
+
+  # POST /books (exercise 03/ex2). Arguments: [isbn] [title]
+  client-add:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        echo "== POST /books {\"isbn\":\"$$1\",\"title\":\"$$2\"}"
+        curl -s -i --retry 30 --retry-connrefused --retry-delay 2 -X POST http://library-server:8080/books \
+             -H 'Content-Type: application/json' -d "{\"isbn\":\"$$1\",\"title\":\"$$2\"}"
+        echo
+      - client-add
+    command: ["978-0135957059", "The Pragmatic Programmer"]
+
+  # GET /books_etag with status line and headers. Run it a few times: about half of the calls return 304.
+  client-etag:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint: ["curl", "-s", "-i", "--retry", "30", "--retry-connrefused", "--retry-delay", "2"]
+    command: ["http://library-server:8080/books_etag"]
+
+  # Race test: returns the book (ignore the result), then sends N borrow requests AT THE SAME TIME.
+  # Correct server: exactly one "200", all others "409". Arguments: [isbn] [n]
+  race:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE=http://library-server:8080
+        ISBN=$$1
+        N=$${2:-20}
+        curl -s -o /dev/null --retry 30 --retry-connrefused --retry-delay 2 -X PUT $$BASE/books/$$ISBN/return
+        rm -rf /tmp/race && mkdir -p /tmp/race
+        echo "== $$N parallel PUT /books/$$ISBN/borrow"
+        i=0
+        while [ $$i -lt $$N ]; do
+          curl -s -o /dev/null -w '%{http_code}\n' -X PUT $$BASE/books/$$ISBN/borrow > /tmp/race/$$i &
+          i=$$((i+1))
+        done
+        wait
+        echo "count HTTP-status"
+        cat /tmp/race/* | sort | uniq -c
+      - race
+    command: ["978-0134685991", "20"]
+
+volumes:
+  # NuGet package cache (same name in all C# exercises, so it is shared)
+  library-nuget:
+    name: library-nuget
+  # Database files: survive "docker compose down", deleted by "docker compose down -v"
+  library-pgdata:

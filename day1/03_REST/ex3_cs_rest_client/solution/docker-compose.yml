@@ -1,0 +1,134 @@
+# Library REST service (C#, ASP.NET Core minimal API, .NET 10) with Docker Compose - exercises 03/ex1-ex3 (C#).
+#
+#   docker compose up -d build --wait            -> build both apps -> out/library-api/, out/library-client/
+#   docker compose up -d library-server --wait   -> start the server, wait until port 8080 answers
+#   docker compose run --rm client               -> list books and borrow the default ISBN
+#   docker compose run --rm client-return        -> PUT /books/978-0134685991/return
+#   docker compose run --rm client-return 123    -> 404
+#   docker compose run --rm client-etag          -> GET /books_etag (randomly 200 or 304)
+#   docker compose run --rm client-add           -> POST /books (exercise 03/ex2): 201, then 409 the second time
+#   docker compose run --rm library-client       -> exercise 03/ex3: read the list 5 times through the ETag cache
+#   docker compose run --rm library-client 5 978-0134685991   -> read 5x, borrow, read 5x again
+#   docker compose logs -f library-server
+#   docker compose down
+#
+# Swagger UI: http://localhost:8080/swagger   OpenAPI: http://localhost:8080/openapi/v1.json
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-03-ex3-cs
+
+services:
+
+  # Step 1: build both apps -> out/library-api/Library.Api.dll, out/library-client/Library.Client.dll
+  build:
+    image: mcr.microsoft.com/dotnet/sdk:10.0
+    working_dir: /src
+    volumes:
+      - .:/src
+      - library-nuget:/root/.nuget/packages
+    entrypoint: ["bash", "-c"]
+    command:
+      - >-
+        dotnet publish Library.Api/Library.Api.csproj -c Release -o out/library-api &&
+        dotnet publish Library.Client/Library.Client.csproj -c Release -o out/library-client
+
+  # Step 2: the REST server (ASP.NET Core runtime image, port 8080)
+  library-server:
+    image: mcr.microsoft.com/dotnet/aspnet:10.0
+    working_dir: /src
+    volumes:
+      - .:/src
+    ports:
+      - "8080:8080"
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+    command: ["dotnet", "out/library-api/Library.Api.dll"]
+
+    # Healthy when port 8080 accepts TCP connections
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/8080"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # curl client: lists books, then borrows the ISBN (if not empty). Argument: [isbn]
+  # --retry: waits for the server if it is still starting. Exit code 0 when the borrow returns 200.
+  client:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE=http://library-server:8080
+        echo "== GET /books"
+        curl -s --retry 30 --retry-connrefused --retry-delay 2 $$BASE/books
+        echo
+        if [ -n "$$1" ]; then
+          echo "== PUT /books/$$1/borrow"
+          code=$$(curl -s -o /tmp/body -w '%{http_code}' -X PUT $$BASE/books/$$1/borrow)
+          cat /tmp/body 2>/dev/null
+          echo
+          echo "HTTP $$code"
+          [ "$$code" = "200" ]
+        fi
+      - client
+    command: ["978-0134685991"]
+
+  # curl client: PUT /books/{isbn}/return (exercise 03/ex1). Argument: [isbn]
+  client-return:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE=http://library-server:8080
+        echo "== PUT /books/$$1/return"
+        code=$$(curl -s --retry 30 --retry-connrefused --retry-delay 2 -o /tmp/body -w '%{http_code}' -X PUT $$BASE/books/$$1/return)
+        cat /tmp/body 2>/dev/null
+        echo
+        echo "HTTP $$code"
+        [ "$$code" = "200" ]
+      - client-return
+    command: ["978-0134685991"]
+
+  # POST /books (exercise 03/ex2). Arguments: [isbn] [title]
+  client-add:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        echo "== POST /books {\"isbn\":\"$$1\",\"title\":\"$$2\"}"
+        curl -s -i --retry 30 --retry-connrefused --retry-delay 2 -X POST http://library-server:8080/books \
+             -H 'Content-Type: application/json' -d "{\"isbn\":\"$$1\",\"title\":\"$$2\"}"
+        echo
+      - client-add
+    command: ["978-0135957059", "The Pragmatic Programmer"]
+
+  # GET /books_etag with status line and headers. Run it a few times: about half of the calls return 304.
+  client-etag:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint: ["curl", "-s", "-i", "--retry", "30", "--retry-connrefused", "--retry-delay", "2"]
+    command: ["http://library-server:8080/books_etag"]
+
+  # Exercise 03/ex3: the C# REST client (console app, .NET runtime image). Arguments: [rounds] [isbn]
+  # No depends_on: "run" would start the build again. Start the server first (see the top of this file).
+  library-client:
+    image: mcr.microsoft.com/dotnet/runtime:10.0
+    profiles: ["client"]
+    working_dir: /src
+    volumes:
+      - .:/src
+    environment:
+      Library__Url: http://library-server:8080
+    entrypoint: ["dotnet", "out/library-client/Library.Client.dll"]
+    command: ["5"]
+
+volumes:
+  # NuGet package cache (same name in all C# exercises, so it is shared)
+  library-nuget:
+    name: library-nuget

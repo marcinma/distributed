@@ -1,0 +1,4 @@
+# Build output (created by "dotnet publish" in the build container)
+bin/
+obj/
+out/
