@@ -1,6 +1,6 @@
 # 01_kafka_transactions / ex3 (C#) – One transaction, two topics
 
-**Goal:** the C# version of `../ex3_atomic_two_topics`. Besides the answer for the client, the library now publishes a
+**Goal:** Besides the answer for the client, the library now publishes a
 **fact** for other services: `BOOK_BORROWED` on topic `book-events`. Answer and event must be consistent: no answer
 "BORROWED" without an event, and no event for a borrow that did not happen. Write both – and the consumer offset –
 in **one** Kafka transaction.
@@ -52,5 +52,4 @@ docker compose down -v
   of the Kafka transaction?
 - `At` is stored in `processed_requests`. Why must the repeated processing **not** take a new timestamp?
 
-## Solution
 

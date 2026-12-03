@@ -1,10 +1,10 @@
 # 01_kafka_transactions / ex1 (C#) – Idempotent producer and idempotent consumer
 
-**Goal:** the C# version of `../ex1_idempotent`. Kafka delivers messages **at least once**. A request can arrive
+**Goal:**  Kafka delivers messages **at least once**. A request can arrive
 twice: the client sends it again after a timeout, or the service reads it again after a crash or a rebalance.
 Make the C# library safe for that: the same request must give the **same answer**, and the book is borrowed only once.
 
-Time: about 30 minutes. Start from the day 1 C# Kafka library: `../../../day1/05_Kafka/ex2_cs_dead_letter_queue/solution`.
+Start from the day 1 C# Kafka library: `../../../day1/05_Kafka/ex2_cs_dead_letter_queue/solution`.
 
 ## Two kinds of "idempotent"
 

@@ -1,6 +1,10 @@
 # 01_kafka_transactions / ex2 (C#) – Exactly-once processing with Kafka transactions
 
-
+**Goal:** `library-service` reads a request, writes a result and then commits the request offset.
+If it crashes **between** "write result" and "commit offset", the request is read again and a second
+result is written (ex1 made that harmless, but it is still a duplicate in the topic).
+With a **Kafka transaction** the result records and the consumer offsets are committed **together**:
+either both happen or none. This is Kafka's *exactly-once* (read → process → write).
 
 ## How it works (Confluent.Kafka)
 

@@ -6,7 +6,7 @@ result is written (ex1 made that harmless, but it is still a duplicate in the to
 With a **Kafka transaction** the result records and the consumer offsets are committed **together**:
 either both happen or none. This is Kafka's *exactly-once* (read → process → write).
 
-Time: about 45 minutes. Start from your ex1 result or `../ex1_idempotent/solution`.
+Start from your ex1 result or `../ex1_idempotent/solution`.
 
 ## How it works
 
