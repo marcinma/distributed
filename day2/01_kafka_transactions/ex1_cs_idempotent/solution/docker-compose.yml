@@ -1,0 +1,306 @@
+# Library service (C#, ASP.NET Core minimal API, .NET 10): REST + PostgreSQL (EF Core) + Kafka - day 2 / 01 ex1 (C#).
+#
+#   docker compose up -d build --wait            -> build both apps -> out/library-api/, out/borrow-client/
+#   docker compose up -d library-server --wait   -> start postgres + kafka + server, wait until port 8080 answers
+#   docker compose run --rm kafka-client 978-0134685991   -> exercise 05/ex1: borrow over Kafka
+#   docker compose run --rm kafka-return 978-0134685991   -> exercise 05/ex1: send a return request (console producer)
+#   docker compose run --rm kafka-read return-results     -> exercise 05/ex1: read a topic (key + value)
+#   docker compose run --rm kafka-send borrow-requests '978-0134685991|{"isbn":"978-0134685991"}'   -> exercise 05/ex2
+#   docker compose run --rm kafka-read borrow-requests-dlq   -> exercise 05/ex2: the dead letter queue (with headers)
+#   KAFKA_FAILURE_STRATEGY=fail docker compose up -d library-server   -> exercise 05/ex2: try without DLQ
+#   docker compose run --rm send-twice                    -> day 2 / 01 ex1: the SAME request (id dup-1) twice
+#   docker compose run --rm send-twice 978-0132350884 dup-2
+#   docker compose exec postgres psql -U library -c "select * from processed_requests"
+#   docker compose run --rm race                 -> 20 parallel borrows of one book (see exercise 04/ex2)
+#   docker compose exec postgres psql -U library -c "select * from books order by isbn"
+#   docker compose restart library-server        -> data is still there
+#   docker compose stop postgres                 -> exercise 04/ex3: database down (start postgres = back)
+#   docker compose pause postgres                -> exercise 04/ex3: database hangs (unpause postgres = back)
+#   curl -s http://localhost:8080/health/ready   -> health incl. database check
+#   docker compose run --rm client               -> list books and borrow the default ISBN
+#   docker compose run --rm client-return        -> PUT /books/978-0134685991/return
+#   docker compose run --rm client-return 123    -> 404
+#   docker compose run --rm client-etag          -> GET /books_etag (randomly 200 or 304)
+#   docker compose run --rm client-add           -> POST /books (exercise 03/ex2): 201, then 409 the second time
+#   docker compose logs -f library-server
+#   docker compose down                          -> stop; data stays in the volume library-pgdata
+#   docker compose down -v                       -> stop AND delete the data
+#
+# Swagger UI: http://localhost:8080/swagger   OpenAPI: http://localhost:8080/openapi/v1.json
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-d2-01-ex1-cs
+
+services:
+
+  # PostgreSQL 17. Local workshop credentials only (never use them outside your machine).
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: library
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library
+    ports:
+      - "5432:5432"          # for tools on the host (psql, DBeaver, IDE, dotnet run)
+    volumes:
+      - library-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "library", "-d", "library"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Kafka broker, single node in KRaft mode (same as the Java Kafka example)
+  kafka:
+    image: apache/kafka:4.1.1
+    ports:
+      - "9094:9094"          # EXTERNAL listener for tools / apps running on the host
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # Two client listeners: INTERNAL for containers (kafka:9092), EXTERNAL for the host (localhost:9094).
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:9094,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # Only one broker -> internal topics can have only 1 copy
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Consumer groups start at once (default waits 3 s)
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "kafka:9092"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  # Creates the topics (3 partitions each) and exits
+  kafka-init:
+    image: apache/kafka:4.1.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint:
+      - bash
+      - -c
+      - |
+        for t in borrow-requests borrow-results return-requests return-results borrow-requests-dlq return-requests-dlq; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic $$t --partitions 3 --replication-factor 1
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic borrow-requests,borrow-results,return-requests,return-results
+
+  # Step 1: build both apps -> out/library-api/Library.Api.dll, out/borrow-client/Library.BorrowClient.dll
+  build:
+    image: mcr.microsoft.com/dotnet/sdk:10.0
+    working_dir: /src
+    volumes:
+      - .:/src
+      - library-nuget:/root/.nuget/packages
+    entrypoint: ["bash", "-c"]
+    command:
+      - >-
+        dotnet publish Library.Api/Library.Api.csproj -c Release -o out/library-api &&
+        dotnet publish Library.BorrowClient/Library.BorrowClient.csproj -c Release -o out/borrow-client
+
+  # Step 2: the REST server (ASP.NET Core runtime image, port 8080)
+  library-server:
+    image: mcr.microsoft.com/dotnet/aspnet:10.0
+    working_dir: /src
+    volumes:
+      - .:/src
+    ports:
+      - "8080:8080"
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+      # Exercise 04/ex1: the database in Compose. Local workshop credentials only - in TEST/PROD the
+      # connection string comes from a secret store / environment, never from a file in Git.
+      # Exercise 04/ex3: fail fast - Timeout = connect / pool wait (s), Command Timeout = one SQL command (s)
+      ConnectionStrings__Library: "Host=postgres;Port=5432;Database=library;Username=library;Password=library;Timeout=2;Command Timeout=5"
+      # Exercise 05/ex1
+      Kafka__BootstrapServers: kafka:9092
+      # Exercise 05/ex2: fail | ignore | dead-letter-queue
+      Kafka__FailureStrategy: ${KAFKA_FAILURE_STRATEGY:-dead-letter-queue}
+    command: ["dotnet", "out/library-api/Library.Api.dll"]
+    depends_on:
+
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    # Healthy when port 8080 accepts TCP connections
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/8080"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # curl client: lists books, then borrows the ISBN (if not empty). Argument: [isbn]
+  # --retry: waits for the server if it is still starting. Exit code 0 when the borrow returns 200.
+  client:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE=http://library-server:8080
+        echo "== GET /books"
+        curl -s --retry 30 --retry-connrefused --retry-delay 2 $$BASE/books
+        echo
+        if [ -n "$$1" ]; then
+          echo "== PUT /books/$$1/borrow"
+          code=$$(curl -s -o /tmp/body -w '%{http_code}' -X PUT $$BASE/books/$$1/borrow)
+          cat /tmp/body 2>/dev/null
+          echo
+          echo "HTTP $$code"
+          [ "$$code" = "200" ]
+        fi
+      - client
+    command: ["978-0134685991"]
+
+  # curl client: PUT /books/{isbn}/return (exercise 03/ex1). Argument: [isbn]
+  client-return:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE=http://library-server:8080
+        echo "== PUT /books/$$1/return"
+        code=$$(curl -s --retry 30 --retry-connrefused --retry-delay 2 -o /tmp/body -w '%{http_code}' -X PUT $$BASE/books/$$1/return)
+        cat /tmp/body 2>/dev/null
+        echo
+        echo "HTTP $$code"
+        [ "$$code" = "200" ]
+      - client-return
+    command: ["978-0134685991"]
+
+  # POST /books (exercise 03/ex2). Arguments: [isbn] [title]
+  client-add:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        echo "== POST /books {\"isbn\":\"$$1\",\"title\":\"$$2\"}"
+        curl -s -i --retry 30 --retry-connrefused --retry-delay 2 -X POST http://library-server:8080/books \
+             -H 'Content-Type: application/json' -d "{\"isbn\":\"$$1\",\"title\":\"$$2\"}"
+        echo
+      - client-add
+    command: ["978-0135957059", "The Pragmatic Programmer"]
+
+  # GET /books_etag with status line and headers. Run it a few times: about half of the calls return 304.
+  client-etag:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint: ["curl", "-s", "-i", "--retry", "30", "--retry-connrefused", "--retry-delay", "2"]
+    command: ["http://library-server:8080/books_etag"]
+
+  # Race test: returns the book (ignore the result), then sends N borrow requests AT THE SAME TIME.
+  # Correct server: exactly one "200", all others "409". Arguments: [isbn] [n]
+  race:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE=http://library-server:8080
+        ISBN=$$1
+        N=$${2:-20}
+        curl -s -o /dev/null --retry 30 --retry-connrefused --retry-delay 2 -X PUT $$BASE/books/$$ISBN/return
+        rm -rf /tmp/race && mkdir -p /tmp/race
+        echo "== $$N parallel PUT /books/$$ISBN/borrow"
+        i=0
+        while [ $$i -lt $$N ]; do
+          curl -s -o /dev/null -w '%{http_code}\n' -X PUT $$BASE/books/$$ISBN/borrow > /tmp/race/$$i &
+          i=$$((i+1))
+        done
+        wait
+        echo "count HTTP-status"
+        cat /tmp/race/* | sort | uniq -c
+      - race
+    command: ["978-0134685991", "20"]
+
+  # Exercise 05/ex1: borrow one book over Kafka (C# console app). Argument: [isbn]
+  # Exit code 0 = BORROWED, 1 = NOT_FOUND / ALREADY_BORROWED, 2 = no answer.
+  # No depends_on: "run" would start the build again. Start the server first (see the top of this file).
+  kafka-client:
+    image: mcr.microsoft.com/dotnet/runtime:10.0
+    profiles: ["client"]
+    working_dir: /src
+    volumes:
+      - .:/src
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    entrypoint: ["dotnet", "out/borrow-client/Library.BorrowClient.dll"]
+    command: ["978-0134685991"]
+
+  # Exercise 05/ex1: one return request into return-requests (there is no return client). Argument: [isbn]
+  kafka-return:
+    image: apache/kafka:4.1.1
+    profiles: ["client"]
+    entrypoint:
+      - bash
+      - -c
+      - |
+        echo "$$1|{\"requestId\":\"r-$$RANDOM\",\"isbn\":\"$$1\"}" | /opt/kafka/bin/kafka-console-producer.sh \
+          --bootstrap-server kafka:9092 --topic return-requests --property parse.key=true --property key.separator='|'
+        echo "sent: return $$1"
+      - kafka-return
+    command: ["978-0134685991"]
+
+  # Day 2 / 01 ex1: sends the SAME borrow request twice (same requestId). Arguments: [isbn] [requestId]
+  send-twice:
+    image: apache/kafka:4.1.1
+    profiles: ["client"]
+    entrypoint:
+      - bash
+      - -c
+      - |
+        LINE="$$1|{\"requestId\":\"$$2\",\"isbn\":\"$$1\"}"
+        printf '%s\n%s\n' "$$LINE" "$$LINE" | /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:9092 \
+          --topic borrow-requests --property parse.key=true --property key.separator='|'
+        echo "sent twice: $$LINE"
+      - send-twice
+    command: ["978-0134685991", "dup-1"]
+
+  # Exercise 05/ex2: sends one line "key|value" (2nd argument) to a topic (1st argument)
+  kafka-send:
+    image: apache/kafka:4.1.1
+    profiles: ["client"]
+    entrypoint:
+      - bash
+      - -c
+      - |
+        echo "$$2" | /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:9092 --topic $$1 \
+          --property parse.key=true --property key.separator='|'
+        echo "sent to $$1: $$2"
+      - kafka-send
+    command: ["borrow-requests", "978-0134685991|{\"isbn\":\"978-0134685991\"}"]
+
+  # Reads a topic (argument) from the beginning: key + value (+ headers). Stops after 5 s without new messages.
+  kafka-read:
+    image: apache/kafka:4.1.1
+    profiles: ["client"]
+    entrypoint:
+      - bash
+      - -c
+      - |
+        /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic $$1 --from-beginning \
+          --property print.key=true --property print.headers=true --timeout-ms 5000 2>/dev/null
+        echo "(end of $$1)"
+      - kafka-read
+    command: ["return-results"]
+
+volumes:
+  # NuGet package cache (same name in all C# exercises, so it is shared)
+  library-nuget:
+    name: library-nuget
+  # Database files: survive "docker compose down", deleted by "docker compose down -v"
+  library-pgdata:

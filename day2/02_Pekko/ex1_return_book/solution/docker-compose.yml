@@ -1,0 +1,191 @@
+# Library with Apache Pekko (actor per book, Cluster Sharding, event sourcing) + Apache Kafka + PostgreSQL.
+#
+#   docker compose up -d                          -> Kafka, topics, PostgreSQL, build, library-1 + library-2
+#   docker compose run --rm client                -> borrow the default ISBN (978-0134685991)
+#   docker compose run --rm client 978-0132350884
+#   docker compose logs -f library-1 library-2    -> see which node reads the request and which node owns the book
+#   docker compose restart library-1 library-2    -> books stay borrowed (events are in PostgreSQL)
+#   docker compose down                           -> stop; borrowed state stays in volume pekko-pgdata
+#   docker compose down -v                        -> stop and delete the borrowed state
+#
+# Same topics and JSON as the Kafka example. Stop the Kafka example first (both use host port 9094).
+#
+# Exercise 02/ex1 (return a book):
+#   docker compose run --rm send return-requests 978-0134685991   -> return request (console producer)
+#   docker compose run --rm results return-results                -> all return answers (stops after 5 s)
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-d2-02-ex1
+
+services:
+
+  # Kafka broker, single node in KRaft mode (same as the Kafka example)
+  kafka:
+    image: apache/kafka:4.1.1
+    ports:
+      - "9094:9094"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:9094,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "kafka:9092"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  # Creates the two topics (3 partitions each) and exits
+  kafka-init:
+    image: apache/kafka:4.1.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint:
+      - bash
+      - -c
+      - |
+        for t in borrow-requests borrow-results return-requests return-results; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic $$t --partitions 3 --replication-factor 1
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic borrow-requests,borrow-results,return-requests,return-results
+
+  # Event journal of the book actors. db/*.sql creates the tables on the first start.
+  # Workshop-only credentials (local container, not a real secret).
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: library
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+      - pekko-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "library", "-d", "library"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Build both apps -> library-service/target/library-service.jar (+ target/lib)
+  #                    borrow-client/target/quarkus-app/quarkus-run.jar
+  build:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: ["mvn", "-B", "package"]
+
+  # Pekko cluster node 1 (first seed node: starts the cluster if nobody else is running)
+  library-1:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment: &library-env
+      PEKKO_HOST: library-1
+      SEED_HOST: library-1
+      SEED_HOST_2: library-2
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      DB_HOST: postgres
+      DB_USER: library
+      DB_PASSWORD: library
+    command: ["java", "-jar", "library-service/target/library-service.jar"]
+    # The Kafka stream exits the JVM with code 1 on errors -> restart and read the uncommitted requests again
+    restart: on-failure
+    depends_on: &library-deps
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+
+  # Pekko cluster node 2 (joins the running cluster; never starts a new one)
+  library-2:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      <<: *library-env
+      PEKKO_HOST: library-2
+    command: ["java", "-jar", "library-service/target/library-service.jar"]
+    restart: on-failure
+    depends_on: *library-deps
+
+  # The borrowing client (copy of the Kafka example's client). Only with "docker compose run" (profile "client").
+  # Exit code 0 = BORROWED, 1 = NOT_FOUND / ALREADY_BORROWED, 2 = no answer (timeout).
+  client:
+    image: maven:3-eclipse-temurin-25-noble
+    profiles: ["client"]
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    entrypoint: ["java", "-jar", "borrow-client/target/quarkus-app/quarkus-run.jar"]
+    command: ["978-0134685991"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # Sends ONE request with the console producer. Arguments: <topic> <isbn> [requestId] [memberId]
+  # JSON: {"requestId":"...","isbn":"..."} (+ "memberId" if given). Key = isbn.
+  send:
+    image: apache/kafka:4.1.1
+    profiles: ["client"]
+    entrypoint:
+      - bash
+      - -c
+      - |
+        TOPIC=$$1
+        ISBN=$$2
+        REQ=$${3:-manual-$$RANDOM}
+        MEMBER=$$4
+        if [ -n "$$MEMBER" ]; then
+          JSON="{\"requestId\":\"$$REQ\",\"isbn\":\"$$ISBN\",\"memberId\":\"$$MEMBER\"}"
+        else
+          JSON="{\"requestId\":\"$$REQ\",\"isbn\":\"$$ISBN\"}"
+        fi
+        echo "$$TOPIC <- $$ISBN|$$JSON"
+        echo "$$ISBN|$$JSON" | /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:9092 \
+          --topic $$TOPIC --property parse.key=true --property key.separator='|'
+      - send
+    command: ["return-requests", "978-0134685991"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # Prints all records of a topic (key + value), stops after 5 s without new records. Argument: [topic]
+  results:
+    image: apache/kafka:4.1.1
+    profiles: ["client"]
+    entrypoint:
+      - bash
+      - -c
+      - |
+        /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 \
+          --topic $${1:-borrow-results} --from-beginning --property print.key=true --timeout-ms 5000 2>/dev/null
+        echo "(topic: $${1:-borrow-results})"
+      - results
+    command: ["borrow-results"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+volumes:
+  # Maven download cache (shared with the REST, gRPC and Kafka examples)
+  library-m2:
+    name: library-m2
+  # PostgreSQL data = the stored events (borrowed books)
+  pekko-pgdata:

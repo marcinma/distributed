@@ -1,0 +1,172 @@
+# Library over Apache Kafka (Quarkus Messaging) with Docker Compose.
+#
+#   docker compose up -d                          -> Kafka, topics, build (mvn package), library-1 + library-2
+#   docker compose run --rm client                -> borrow the default ISBN (978-0134685991)
+#   docker compose run --rm client 978-0132350884
+#   docker compose logs -f library-1 library-2
+#
+# Exercise 03/ex1 (sharding = 2 partitions, 2 instances):
+#   docker compose run --rm borrow-all          -> borrow all 5 books, see which instance handled which book
+#   docker compose run --rm groups              -> which instance owns which partition (consumer group)
+#   docker compose stop library-2               -> library-1 gets both partitions (rebalance)
+#   docker compose down                           -> stop (Kafka data is lost, like the in-memory books)
+#
+# Topics:
+#   borrow-requests  client  -> library   {"requestId":"...","isbn":"..."}
+#   borrow-results   library -> clients   {"requestId":"...","isbn":"...","status":"BORROWED|NOT_FOUND|ALREADY_BORROWED",...}
+#
+# Watch all results (second terminal):
+#   docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 \
+#       --topic borrow-results --from-beginning --property print.key=true
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-d2-03-ex1
+
+services:
+
+  # Kafka broker, single node in KRaft mode (broker + controller in one process, no ZooKeeper)
+  kafka:
+    image: apache/kafka:4.1.1
+    ports:
+      - "9094:9094"          # EXTERNAL listener for tools / apps running on the host
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # Two client listeners: INTERNAL for containers (kafka:9092), EXTERNAL for the host (localhost:9094).
+      # CONTROLLER is used only by the KRaft controller itself.
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:9094,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # Only one broker -> internal topics can have only 1 copy
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Consumer groups start at once (default waits 3 s) -> faster client runs
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "kafka:9092"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  # Creates the two topics (2 partitions each = 2 shards) and exits. Safe to run again (--if-not-exists).
+  kafka-init:
+    image: apache/kafka:4.1.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint:
+      - bash
+      - -c
+      - |
+        for t in borrow-requests borrow-results; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic $$t --partitions 2 --replication-factor 1
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic borrow-requests,borrow-results
+
+  # Build both apps -> library-service/target/quarkus-app/quarkus-run.jar
+  #                    borrow-client/target/quarkus-app/quarkus-run.jar
+  build:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: ["mvn", "-B", "package"]
+
+  # The library, instance 1. Same consumer group as instance 2 -> Kafka splits the 2 partitions between them.
+  library-1:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment: &library-env
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      LIBRARY_INSTANCE: library-1
+    command: ["java", "-jar", "library-service/target/quarkus-app/quarkus-run.jar"]
+    depends_on: &library-deps
+      kafka-init:
+        condition: service_completed_successfully
+
+  # The library, instance 2 (same jar, other name)
+  library-2:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      <<: *library-env
+      LIBRARY_INSTANCE: library-2
+    command: ["java", "-jar", "library-service/target/quarkus-app/quarkus-run.jar"]
+    depends_on: *library-deps
+
+  # The borrowing client. Only runs with "docker compose run" (profile "client").
+  # Argument: [isbn]. Publishes to borrow-requests, waits on borrow-results.
+  # Exit code 0 = BORROWED, 1 = NOT_FOUND / ALREADY_BORROWED, 2 = no answer (timeout).
+  # Needs "docker compose up -d" first (the jar is built there).
+  client:
+    image: maven:3-eclipse-temurin-25-noble
+    profiles: ["client"]
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    entrypoint: ["java", "-jar", "borrow-client/target/quarkus-app/quarkus-run.jar"]
+    command: ["978-0134685991"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # Borrows all 5 books, one client run per book (exercise 03/ex1)
+  borrow-all:
+    image: maven:3-eclipse-temurin-25-noble
+    profiles: ["client"]
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    entrypoint:
+      - bash
+      - -c
+      - |
+        for isbn in 978-0132350884 978-0201633610 978-0134685991 978-1617294945 978-0596007126; do
+          java -jar borrow-client/target/quarkus-app/quarkus-run.jar $$isbn | grep -v "^== "
+        done
+        exit 0
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # Consumer group library-service: which instance (CONSUMER-ID / HOST) has which PARTITION, and the LAG
+  groups:
+    image: apache/kafka:4.1.1
+    profiles: ["client"]
+    entrypoint: ["/opt/kafka/bin/kafka-consumer-groups.sh", "--bootstrap-server", "kafka:9092",
+                 "--describe", "--group", "library-service"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # Number of records per partition (end offsets) of a topic. Argument: [topic]
+  offsets:
+    image: apache/kafka:4.1.1
+    profiles: ["client"]
+    entrypoint:
+      - bash
+      - -c
+      - /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server kafka:9092 --topic $${1:-borrow-requests}
+      - offsets
+    command: ["borrow-requests"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+volumes:
+  # Maven download cache (same name as in the REST and gRPC examples, so it is shared)
+  library-m2:
+    name: library-m2
