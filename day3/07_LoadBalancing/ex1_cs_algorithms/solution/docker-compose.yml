@@ -1,0 +1,151 @@
+# Load balancing with OpenResty (nginx + Lua) and 3 instances of the C# library service.
+#
+#   docker compose run --rm build          -> dotnet publish -> out/Library.dll (used by all 3 libraries)
+#   docker compose up -d                   -> start library1..3 and the load balancer (builds the OpenResty image once)
+#   docker compose run --rm client         -> 30 calls to GET /books through the LB, count per library
+#   docker compose run --rm client 60 0.1  -> 60 calls, 0.1 s between calls
+#   docker compose logs -f openresty
+#   docker compose stop library2           -> LB stops sending traffic to library2
+#   LB_ALGORITHM=least_conn docker compose up -d openresty   -> exercise 07/ex1: change the algorithm (memory|wrr|least_conn)
+#   docker compose run --rm load 4 20      -> exercise 07/ex1: 4 parallel clients x 20 calls, count per library
+#   docker compose down
+#
+# Load balancer:  http://localhost:8080/books   (header X-Instance = library that answered)
+# LB status:      http://localhost:8080/lb/status
+# Libraries:      http://localhost:8081, 8082, 8083  (/books, /metrics)
+
+# Same settings for library1, library2, library3 (runs the output of the build service)
+x-library: &library
+  image: mcr.microsoft.com/dotnet/aspnet:10.0
+  working_dir: /app
+  volumes:
+    - .:/app:ro
+  command: ["dotnet", "out/Library.dll"]
+  # Healthy when port 8080 accepts TCP connections
+  healthcheck:
+    test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/8080"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-d3-07-ex1-cs
+
+services:
+
+  # Step 1 (run once, and after every code change): docker compose run --rm build
+  build:
+    image: mcr.microsoft.com/dotnet/sdk:10.0
+    profiles: ["build"]
+    working_dir: /src
+    volumes:
+      - .:/src
+      - library-nuget:/root/.nuget/packages
+    command: ["dotnet", "publish", "Library.csproj", "-c", "Release", "-o", "out"]
+
+  # Step 2: three instances of the same library, each with its own name and in-memory state
+  library1:
+    <<: *library
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+      LIBRARY_NAME: library1
+    ports:
+      - "8081:8080"
+
+  library2:
+    <<: *library
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+      LIBRARY_NAME: library2
+    ports:
+      - "8082:8080"
+
+  library3:
+    <<: *library
+    environment:
+      ASPNETCORE_HTTP_PORTS: "8080"
+      LIBRARY_NAME: library3
+      # Exercise 07/ex1: library3 is slow (ms per GET /books)
+      LIBRARY_DELAY_MS: ${LIBRARY3_DELAY_MS:-300}
+    ports:
+      - "8083:8080"
+
+  # Step 3: OpenResty load balancer (port 8080 on the host)
+  openresty:
+    build: ./openresty
+    ports:
+      - "8080:80"
+    environment:
+      # Exercise 07/ex1: memory | wrr | least_conn
+      LB_ALGORITHM: ${LB_ALGORITHM:-wrr}
+    volumes:
+      - ./openresty/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro
+      - ./openresty/lua:/etc/nginx/lua:ro
+    depends_on:
+      library1:
+        condition: service_healthy
+      library2:
+        condition: service_healthy
+      library3:
+        condition: service_healthy
+
+  # curl client. Only runs with "docker compose run" (profile "client").
+  # Arguments: [count] [delay in seconds]. Calls GET /books through the LB,
+  # prints the library that answered (X-Instance header), then the count per library.
+  client:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        N=$${1:-30}
+        DELAY=$${2:-0.2}
+        BASE=http://openresty
+        i=0
+        while [ $$i -lt $$N ]; do
+          curl -s -o /dev/null -D - $$BASE/books | tr -d '\r' \
+            | awk -F': ' 'tolower($$1) == "x-instance" { print $$2 }'
+          i=$$((i + 1))
+          sleep $$DELAY
+        done > /tmp/out
+        cat /tmp/out | tr '\n' ' '
+        echo
+        echo "== calls per library"
+        sort /tmp/out | uniq -c
+        echo "== GET /lb/status"
+        curl -s $$BASE/lb/status
+      - client
+    command: ["30", "0.2"]
+
+  # Exercise 07/ex1: parallel load. Arguments: [clients] [calls per client].
+  # Each client calls GET /books without a pause; at the end: calls per library and the LB status.
+  load:
+    image: curlimages/curl
+    profiles: ["client"]
+    entrypoint:
+      - sh
+      - -c
+      - |
+        P=$${1:-4}
+        N=$${2:-20}
+        for p in $$(seq 1 $$P); do
+          (
+            for i in $$(seq 1 $$N); do
+              curl -s -o /dev/null -D - http://openresty/books | tr -d '\r' \
+                | awk -F': ' 'tolower($$1) == "x-instance" { print $$2 }'
+            done > /tmp/out.$$p
+          ) &
+        done
+        wait
+        echo "== $$P clients x $$N calls, calls per library"
+        cat /tmp/out.* | sort | uniq -c
+        echo "== GET /lb/status"
+        curl -s http://openresty/lb/status
+      - load
+    command: ["4", "20"]
+
+volumes:
+  # NuGet package cache (same name in all C# exercises, so it is shared)
+  library-nuget:
+    name: library-nuget

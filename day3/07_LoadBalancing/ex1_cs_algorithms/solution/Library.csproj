@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Library REST service (ASP.NET Core minimal API). Built by "docker compose run --rm build" into out/. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Library</AssemblyName>
+    <RootNamespace>Library</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- out/ = build output, openresty/ = load balancer files: not part of the C# project -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);out/**;openresty/**</DefaultItemExcludes>
+  </PropertyGroup>
+
+</Project>
