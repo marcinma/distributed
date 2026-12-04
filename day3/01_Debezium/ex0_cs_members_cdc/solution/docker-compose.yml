@@ -1,0 +1,188 @@
+# Library with Debezium (Change Data Capture): PostgreSQL -> Debezium -> Kafka -> C# consumers (day 2 / 05 ex1, C#).
+#
+#   docker compose up -d                          -> PostgreSQL, Kafka, Kafka Connect + Debezium, register connector, build (dotnet)
+#   docker compose run --rm change-log            -> example 1: every row change, as Debezium sends it   (Ctrl+C to stop)
+#   docker compose run --rm borrow-stats          -> example 2: live borrow/return counts                (Ctrl+C to stop)
+#   docker compose run --rm books-mirror          -> example 3: copy of table books in memory            (Ctrl+C to stop)
+#   docker compose run --rm members-mirror        -> exercise 05/ex1: copy of table members in memory    (Ctrl+C to stop)
+#   docker compose exec postgres psql -U library -d library -c "UPDATE members SET max_loans = 5 WHERE member_id = 'anna'"
+#   docker compose exec postgres psql -U library -d library -c "SELECT borrow_book('978-1617294945', 'piotr')"
+#   docker compose down                           -> stop; data, topics and connector are new on the next "up"
+#
+# Topics (created by Debezium, 3 partitions, key = primary key):
+#   library.public.books        one event per INSERT / UPDATE / DELETE in books
+#   library.public.borrowings   one event per INSERT / UPDATE / DELETE in borrowings
+#   library.public.members      one event per INSERT / UPDATE / DELETE in members (exercise 05/ex1)
+#
+# Uses host ports 5432, 9094, 8083: stop the Pekko, Spark, Kafka and Flink examples first.
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-d2-05-ex1-cs
+
+services:
+
+  # Books and borrowings. db/*.sql creates the tables, sample data and borrow/return functions on the first start.
+  # wal_level=logical: the WAL (write-ahead log) contains row changes that Debezium can read.
+  # Workshop-only credentials (local container, not a real secret).
+  postgres:
+    image: postgres:17
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_DB: library
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library
+    ports:
+      - "5432:5432"          # for psql / IDE / running the examples on the host
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "library", "-d", "library"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Kafka broker, single node in KRaft mode - same settings as the Kafka example
+  kafka:
+    image: apache/kafka:4.1.1
+    ports:
+      - "9094:9094"          # EXTERNAL listener for tools / apps running on the host
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # INTERNAL for containers (kafka:9092), EXTERNAL for the host (localhost:9094), CONTROLLER for KRaft
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:9094,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # Only one broker -> internal topics can have only 1 copy
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Only Kafka Connect creates topics (3 partitions, see connector config). Without this, a Spark
+      # example started before the first Debezium event would create the topic with 1 partition.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "kafka:9092"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  # Kafka Connect with the Debezium connectors already installed.
+  # Kafka Connect = a separate server that runs "connectors" (here: PostgreSQL -> Kafka).
+  # It keeps its own settings in 3 Kafka topics (connect-configs, connect-offsets, connect-status).
+  # REST API on http://localhost:8083
+  connect:
+    image: quay.io/debezium/connect:3.7.1.Final
+    ports:
+      - "8083:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: library-connect
+      CONFIG_STORAGE_TOPIC: connect-configs
+      OFFSET_STORAGE_TOPIC: connect-offsets
+      STATUS_STORAGE_TOPIC: connect-status
+      # Only one broker -> the 3 internal Connect topics can have only 1 copy
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+      # Write the connector position (PostgreSQL LSN) every 5 s, not every 60 s
+      OFFSET_FLUSH_INTERVAL_MS: 5000
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  # Registers the Debezium connector (connector/library-postgres.json) and exits.
+  # PUT = create or update, so it is safe to run again.
+  connect-init:
+    image: curlimages/curl:8.23.0
+    volumes:
+      - ./connector:/connector:ro
+    entrypoint:
+      - sh
+      - -c
+      - |
+        echo "Waiting for Kafka Connect ..."
+        until curl -sf http://connect:8083/connector-plugins > /dev/null; do sleep 2; done
+        curl -sf -X PUT -H "Content-Type: application/json" \
+             --data @/connector/library-postgres.json \
+             http://connect:8083/connectors/library-postgres/config
+        echo
+        sleep 5
+        curl -s http://connect:8083/connectors/library-postgres/status
+        echo
+    depends_on:
+      - connect
+
+  # Build the C# consumers -> out/library-cdc/Library.Cdc.dll
+  build:
+    image: mcr.microsoft.com/dotnet/sdk:10.0
+    working_dir: /src
+    volumes:
+      - .:/src
+      - library-nuget:/root/.nuget/packages
+    command: ["dotnet", "publish", "Library.Cdc/Library.Cdc.csproj", "-c", "Release", "-o", "out/library-cdc"]
+
+  # Example 1: every row change, as Debezium sends it (Ctrl+C to stop)
+  change-log:
+    image: mcr.microsoft.com/dotnet/runtime:10.0
+    profiles: ["examples"]
+    working_dir: /src
+    volumes:
+      - .:/src
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    command: ["dotnet", "out/library-cdc/Library.Cdc.dll", "change-log"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # Example 2: live borrow / return counts per book and per borrower (Ctrl+C to stop)
+  borrow-stats:
+    image: mcr.microsoft.com/dotnet/runtime:10.0
+    profiles: ["examples"]
+    working_dir: /src
+    volumes:
+      - .:/src
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    command: ["dotnet", "out/library-cdc/Library.Cdc.dll", "borrow-stats"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # Example 3: copy of table books in memory (Ctrl+C to stop)
+  books-mirror:
+    image: mcr.microsoft.com/dotnet/runtime:10.0
+    profiles: ["examples"]
+    working_dir: /src
+    volumes:
+      - .:/src
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    command: ["dotnet", "out/library-cdc/Library.Cdc.dll", "books-mirror"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  members-mirror:
+    image: mcr.microsoft.com/dotnet/runtime:10.0
+    profiles: ["examples"]
+    working_dir: /src
+    volumes:
+      - .:/src
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    command: ["dotnet", "out/library-cdc/Library.Cdc.dll", "members-mirror"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+volumes:
+  # NuGet package cache (same name in all C# exercises, so it is shared)
+  library-nuget:
+    name: library-nuget

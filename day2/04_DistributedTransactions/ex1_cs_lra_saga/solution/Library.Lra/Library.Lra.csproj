@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Exercise 04/ex1 (C#): small client for the LRA coordinator's REST protocol (no MicroProfile in .NET) -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Library.Lra</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- HttpContext / HttpRequest for the participant helpers -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+</Project>

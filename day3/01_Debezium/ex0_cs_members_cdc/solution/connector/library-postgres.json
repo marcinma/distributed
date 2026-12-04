@@ -1,0 +1,29 @@
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+
+  "database.hostname": "postgres",
+  "database.port": "5432",
+  "database.user": "library",
+  "database.password": "library",
+  "database.dbname": "library",
+
+  "topic.prefix": "library",
+  "table.include.list": "public.books,public.borrowings,public.members",
+
+  "plugin.name": "pgoutput",
+  "slot.name": "library_slot",
+  "publication.name": "library_publication",
+  "publication.autocreate.mode": "filtered",
+
+  "snapshot.mode": "initial",
+  "time.precision.mode": "connect",
+  "tombstones.on.delete": "false",
+
+  "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "key.converter.schemas.enable": "false",
+  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.schemas.enable": "false",
+
+  "topic.creation.default.partitions": "3",
+  "topic.creation.default.replication.factor": "1"
+}
