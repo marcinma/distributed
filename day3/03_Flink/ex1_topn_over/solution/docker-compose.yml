@@ -1,0 +1,235 @@
+# Library with Apache Flink, on top of the Kafka example.
+#
+#   docker compose up -d                          -> Kafka, topics, PostgreSQL, Pekko library-service (library/) + Flink cluster + builds
+#   docker compose exec jobmanager flink run -d /jobs/library-flink.jar     -> start the base job (count / window / alert)
+#   docker compose exec jobmanager flink run -d -c com.example.library.TopBooksJob /jobs/library-flink.jar   (exercise 03/ex1)
+#   docker compose run --rm requests              -> 30 borrow requests for random books (demand)
+#   docker compose logs -f taskmanager-1 taskmanager-2                        -> job output (count / window / alert)
+#   docker compose run --rm client [isbn]         -> borrow a book (client of the Kafka example)
+#   docker compose stop taskmanager-2             -> failure demo: job restarts from the last checkpoint
+#   docker compose down -v                        -> stop, delete checkpoints
+#
+# Flink web UI: http://localhost:8081
+# Do not run the Kafka example at the same time (both use host port 9094).
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-d3-03-ex1
+
+# Flink configuration for all Flink containers (added to conf/config.yaml by the image)
+x-flink-properties: &flink-properties |
+  jobmanager.rpc.address: jobmanager
+  jobmanager.memory.process.size: 1024m
+  taskmanager.memory.process.size: 1280m
+  taskmanager.memory.managed.fraction: 0.1
+  taskmanager.numberOfTaskSlots: 2
+  parallelism.default: 2
+  taskmanager.load-balance.mode: slots
+  heartbeat.interval: 2 s
+  heartbeat.timeout: 10 s
+  execution.checkpointing.dir: file:///checkpoints
+  execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+  restart-strategy.type: fixed-delay
+  restart-strategy.fixed-delay.attempts: 100
+  restart-strategy.fixed-delay.delay: 5 s
+
+services:
+  kafka:
+    image: apache/kafka:4.1.1
+    ports:
+      - "9094:9094" # EXTERNAL listener for tools / apps running on the host
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # Two client listeners: INTERNAL for containers (kafka:9092), EXTERNAL for the host (localhost:9094).
+      # CONTROLLER is used only by the KRaft controller itself.
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:9094,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # Only one broker -> internal topics can have only 1 copy
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Consumer groups start at once (default waits 3 s) -> faster client runs
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: [ "CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "kafka:9092" ]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  # Creates the topics (3 partitions each; return-* are read / written by the Pekko library-service) and exits. Safe to run again (--if-not-exists).
+  kafka-init:
+    image: apache/kafka:4.1.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint:
+      - bash
+      - -c
+      - |
+        for t in borrow-requests borrow-results return-requests return-results; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic $$t --partitions 3 --replication-factor 1
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic borrow-requests,borrow-results,return-requests,return-results
+
+  # Event journal of the Pekko library-service (library/db/*.sql creates the tables on the first start).
+  # Workshop-only credentials (local container, not a real secret). No host port: avoids clashes.
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: library
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library
+    volumes:
+      - ./library/db:/docker-entrypoint-initdb.d:ro
+      - pekko-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD", "pg_isready", "-U", "library", "-d", "library" ]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Build both library apps (copied from 02_Pekko/ex1 solution) ->
+  #   library/library-service/target/library-service.jar (+ target/lib)
+  #   library/borrow-client/target/quarkus-app/quarkus-run.jar
+  build:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app/library
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: [ "mvn", "-B", "package" ]
+
+  # The library (Pekko, one cluster node): subscribed to borrow-requests, publishes to borrow-results
+  library-service:
+    image: maven:3-eclipse-temurin-25-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      PEKKO_HOST: library-service
+      SEED_HOST: library-service
+      SEED_HOST_2: library-service
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      DB_HOST: postgres
+      DB_USER: library
+      DB_PASSWORD: library
+    command: [ "java", "-jar", "library/library-service/target/library-service.jar" ]
+    # Restarts until the jar is built, and after Kafka stream errors
+    restart: on-failure
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+
+  # The borrowing client. Only runs with "docker compose run" (profile "client").
+  # Argument: [isbn]. Publishes to borrow-requests, waits on borrow-results.
+  # Exit code 0 = BORROWED, 1 = NOT_FOUND / ALREADY_BORROWED, 2 = no answer (timeout).
+  # Needs "docker compose up -d" first (the jar is built there).
+  client:
+    image: maven:3-eclipse-temurin-25-noble
+    profiles: [ "client" ]
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    entrypoint: [ "java", "-jar", "library/borrow-client/target/quarkus-app/quarkus-run.jar" ]
+    command: [ "978-0134685991" ]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # 30 borrow requests for random books, with the borrow client (exercise 03/ex1).
+  # Effective Java (978-0134685991) more often, plus the unknown ISBN 123.
+  requests:
+    image: maven:3-eclipse-temurin-25-noble
+    profiles: [ "client" ]
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    entrypoint:
+      - bash
+      - -c
+      - |
+        BOOKS=(978-0132350884 978-0201633610 978-0134685991 978-1617294945 978-0596007126 978-0134685991 978-0134685991 123)
+        for i in $$(seq 1 $${1:-30}); do
+          java -jar library/borrow-client/target/quarkus-app/quarkus-run.jar $${BOOKS[$$RANDOM % $${#BOOKS[@]}]} | grep -E "^(BORROWED|ALREADY|NOT_FOUND|TIMEOUT)"
+        done
+        exit 0
+      - requests
+    command: [ "30" ]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # Build the job -> target/library-flink.jar
+  flink-build:
+    image: maven:3-eclipse-temurin-17-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: [ "mvn", "-B", "package" ]
+
+  # The checkpoint volume is created as root; Flink runs as user "flink"
+  checkpoints-init:
+    image: flink:2.2.1-java21
+    user: root
+    entrypoint: [ "chown", "-R", "flink:flink", "/checkpoints" ]
+    volumes:
+      - flink-checkpoints:/checkpoints
+
+  # Coordinator: schedules tasks, triggers checkpoints, web UI + REST API on 8081
+  jobmanager:
+    image: flink:2.2.1-java21
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      FLINK_PROPERTIES: *flink-properties
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    volumes:
+      - ./target:/jobs:ro
+      - flink-checkpoints:/checkpoints
+    depends_on:
+      checkpoints-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+
+  # Workers: run the tasks (2 slots each). The job uses 2 slots, so it still fits after one worker is gone.
+  taskmanager-1:
+    image: flink:2.2.1-java21
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: *flink-properties
+    volumes:
+      - flink-checkpoints:/checkpoints
+    depends_on:
+      - jobmanager
+
+  taskmanager-2:
+    image: flink:2.2.1-java21
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: *flink-properties
+    volumes:
+      - flink-checkpoints:/checkpoints
+    depends_on:
+      - jobmanager
+
+volumes:
+  # Checkpoints (state + Kafka offsets), shared by JobManager and TaskManagers.
+  flink-checkpoints:
+  # Maven download cache (shared with the other examples)
+  library-m2:
+    name: library-m2
+  # PostgreSQL data = stored events of the Pekko library-service (borrowed books)
+  pekko-pgdata:

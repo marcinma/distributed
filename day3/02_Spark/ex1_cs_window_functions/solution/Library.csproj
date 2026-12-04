@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Library</AssemblyName>
+    <RootNamespace>Library</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- out/ = build output, output/ = files written by the jobs, db/ = SQL for the container -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);out/**;output/**;db/**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- ".Full" contains the native DuckDB library for Linux, Windows and macOS -->
+    <PackageReference Include="DuckDB.NET.Data.Full" Version="1.5.6" />
+  </ItemGroup>
+
+</Project>

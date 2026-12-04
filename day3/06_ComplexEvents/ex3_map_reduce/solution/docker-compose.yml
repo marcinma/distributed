@@ -1,0 +1,134 @@
+# Map-reduce with Flink on a bounded CDC snapshot of the library database – exercise 06/ex3.
+#
+#   docker compose up -d                                   -> PostgreSQL (wal_level=logical), build, Flink cluster
+#   docker compose exec jobmanager flink run -c com.example.library.MapReduceJob /jobs/library-flink-cdc.jar   (ends by itself)
+#   docker compose logs taskmanager-1 taskmanager-2        -> results (map / per-member / per-book)
+#   docker compose run --rm sql "SELECT borrow_book('978-1617294945', 'ola')"   -> any SQL as user library
+#   docker compose exec postgres psql -U library -d library -c "SELECT slot_name, active, confirmed_flush_lsn FROM pg_replication_slots"
+#   docker compose down -v                                 -> stop, delete database + checkpoints
+#
+# Flink web UI: http://localhost:8081. Host ports 5432 and 8081 must be free.
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-d3-06-ex3
+
+# Flink configuration for all Flink containers (added to conf/config.yaml by the image)
+x-flink-properties: &flink-properties |
+  jobmanager.rpc.address: jobmanager
+  jobmanager.memory.process.size: 1024m
+  taskmanager.memory.process.size: 1536m
+  taskmanager.memory.managed.fraction: 0.1
+  taskmanager.numberOfTaskSlots: 2
+  parallelism.default: 2
+  taskmanager.load-balance.mode: slots
+  heartbeat.interval: 2 s
+  heartbeat.timeout: 10 s
+  execution.checkpointing.dir: file:///checkpoints
+  execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+  restart-strategy.type: fixed-delay
+  restart-strategy.fixed-delay.attempts: 100
+  restart-strategy.fixed-delay.delay: 5 s
+
+services:
+
+  # The library database. wal_level=logical: the WAL contains row changes that CDC can read.
+  # db/*.sql: books, borrowings (+ borrow_book / return_book functions, REPLICA IDENTITY FULL), members.
+  # Workshop-only credentials (local container, not a real secret).
+  postgres:
+    image: postgres:17
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_DB: library
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "library", "-d", "library"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Build the jobs -> target/library-flink-cdc.jar (Java 17, like the Flink example)
+  flink-build:
+    image: maven:3-eclipse-temurin-17-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: ["mvn", "-B", "package"]
+
+  # The checkpoint volume is created as root; Flink runs as user "flink"
+  checkpoints-init:
+    image: flink:2.2.1-java21
+    user: root
+    entrypoint: ["chown", "-R", "flink:flink", "/checkpoints"]
+    volumes:
+      - flink-checkpoints:/checkpoints
+
+  # Coordinator. "flink run" builds the job here, so the CDC connection settings are set here.
+  jobmanager:
+    image: flink:2.2.1-java21
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      FLINK_PROPERTIES: *flink-properties
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: library
+      DB_USER: library
+      DB_PASSWORD: library
+    volumes:
+      - ./target:/jobs:ro
+      - flink-checkpoints:/checkpoints
+    depends_on:
+      checkpoints-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      flink-build:
+        condition: service_completed_successfully
+
+  taskmanager-1:
+    image: flink:2.2.1-java21
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: *flink-properties
+    volumes:
+      - flink-checkpoints:/checkpoints
+    depends_on:
+      - jobmanager
+
+  taskmanager-2:
+    image: flink:2.2.1-java21
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: *flink-properties
+    volumes:
+      - flink-checkpoints:/checkpoints
+    depends_on:
+      - jobmanager
+
+  # Runs one SQL statement as user library. Argument: "<sql>"
+  sql:
+    image: postgres:17
+    profiles: ["client"]
+    environment:
+      PGPASSWORD: library
+    entrypoint: ["psql", "-h", "postgres", "-U", "library", "-d", "library", "-c"]
+    command: ["SELECT * FROM borrowings ORDER BY id"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  # Maven download cache (same name as in the other examples, so it is shared)
+  library-m2:
+    name: library-m2
+  pgdata:
+  # Checkpoints and savepoints (state + WAL positions), shared by JobManager and TaskManagers
+  flink-checkpoints:

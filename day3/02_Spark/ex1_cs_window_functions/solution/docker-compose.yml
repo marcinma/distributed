@@ -1,0 +1,79 @@
+# Library batch analytics with DuckDB (in-process SQL engine, .NET 10) on PostgreSQL, with Docker Compose.
+#
+#   docker compose run --rm build                 -> dotnet publish -> out/Library.dll
+#   docker compose up -d                          -> PostgreSQL (with books + borrowings)
+#   docker compose run --rm list-books            -> example 1: list all books
+#   docker compose run --rm count-borrowed        -> example 2: count borrowed books (SQL + LINQ)
+#   docker compose run --rm loan-windows          -> exercise 02/ex1: window functions
+#   docker compose down                           -> stop; data is created again on the next "up"
+#
+# The examples download DuckDB's postgres extension at start (internet access needed).
+# Host port 5432 must be free (stop the other PostgreSQL examples first).
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-d3-02-ex1-cs
+
+# Same settings for all examples (they run the output of the build service)
+x-example: &example
+  image: mcr.microsoft.com/dotnet/runtime:10.0
+  profiles: ["examples"]
+  working_dir: /app
+  volumes:
+    - .:/app
+  environment:
+    # Workshop-only credentials (local container, not a real secret)
+    PG_CONNECTION: "host=postgres port=5432 dbname=library user=library password=library"
+    REPORT_DATE: "2026-11-30"
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+
+  # Build (run once, and after every code change): docker compose run --rm build
+  build:
+    image: mcr.microsoft.com/dotnet/sdk:10.0
+    profiles: ["build"]
+    working_dir: /src
+    volumes:
+      - .:/src
+      - library-nuget:/root/.nuget/packages
+    command: ["dotnet", "publish", "Library.csproj", "-c", "Release", "-o", "out"]
+
+  # Books and borrowings. db/*.sql creates the tables and the sample data on the first start.
+  # Workshop-only credentials (local container, not a real secret).
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: library
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library
+    ports:
+      - "5432:5432"          # for psql / IDE / running the examples on the host
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "library", "-d", "library"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Example 1. Only runs with "docker compose run" (profile "examples").
+  list-books:
+    <<: *example
+    command: ["dotnet", "out/Library.dll", "list-books"]
+
+  # Example 2. Only runs with "docker compose run" (profile "examples").
+  count-borrowed:
+    <<: *example
+    command: ["dotnet", "out/Library.dll", "count-borrowed"]
+
+  # Exercise 02/ex1: window functions (RANK, AVG OVER, LAG, running total)
+  loan-windows:
+    <<: *example
+    command: ["dotnet", "out/Library.dll", "loan-windows"]
+
+volumes:
+  # NuGet package cache (same name in all C# exercises, so it is shared)
+  library-nuget:
+    name: library-nuget

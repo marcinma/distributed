@@ -1,0 +1,100 @@
+# Library with Apache Spark SQL + PostgreSQL, with Docker Compose.
+#
+#   docker compose up -d                          -> PostgreSQL (with books + borrowings), build (mvn package)
+#   docker compose run --rm list-books            -> example 1: list all books
+#   docker compose run --rm count-borrowed        -> example 2: count borrowed books (Spark SQL + Dataset API)
+#   docker compose run --rm loan-windows          -> exercise 02/ex1: window functions
+#   docker compose down                           -> stop; data is created again on the next "up"
+#
+# Stop the Pekko example first (both use host port 5432).
+
+# Own project name: every exercise has its own containers, network and volumes.
+name: library-d3-02-ex1
+
+services:
+
+  # Books and borrowings. db/*.sql creates the tables and the sample data on the first start.
+  # Workshop-only credentials (local container, not a real secret).
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: library
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library
+    ports:
+      - "5432:5432"          # for psql / IDE / running the examples on the host
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "library", "-d", "library"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Build -> target/library-spark.jar + target/lib/*.jar (Spark and its dependencies)
+  # Java 21 here (not 25): Spark 4.x officially supports Java 17 and 21.
+  build:
+    image: maven:3-eclipse-temurin-21-noble
+    working_dir: /app
+    volumes:
+      - .:/app
+      - library-m2:/root/.m2
+    command: ["mvn", "-B", "package"]
+
+  # Example 1. Only runs with "docker compose run" (profile "examples").
+  list-books:
+    image: maven:3-eclipse-temurin-21-noble
+    profiles: ["examples"]
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/library
+      DB_USER: library
+      DB_PASSWORD: library
+    # @spark-jvm.options = the --add-opens flags Spark needs on Java 17+
+    command: ["java", "@spark-jvm.options", "-cp", "target/library-spark.jar:target/lib/*",
+              "com.example.library.ListBooksMain"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Example 2. Only runs with "docker compose run" (profile "examples").
+  count-borrowed:
+    image: maven:3-eclipse-temurin-21-noble
+    profiles: ["examples"]
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/library
+      DB_USER: library
+      DB_PASSWORD: library
+    command: ["java", "@spark-jvm.options", "-cp", "target/library-spark.jar:target/lib/*",
+              "com.example.library.CountBorrowedMain"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Exercise 02/ex1: window functions (RANK, AVG OVER, LAG, running total)
+  loan-windows:
+    image: maven:3-eclipse-temurin-21-noble
+    profiles: ["examples"]
+    working_dir: /app
+    volumes:
+      - .:/app
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/library
+      DB_USER: library
+      DB_PASSWORD: library
+      REPORT_DATE: "2026-11-30"
+    command: ["java", "@spark-jvm.options", "-cp", "target/library-spark.jar:target/lib/*",
+              "com.example.library.LoanWindowsMain"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  # Maven download cache (same name as in the other examples, so it is shared)
+  library-m2:
+    name: library-m2
